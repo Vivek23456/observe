@@ -1,0 +1,214 @@
+//! Markdown and JSON output.
+use crate::analyze::Stats;
+use crate::config::Config;
+use crate::cost::Volume;
+use crate::replay::{Replay, Verdict};
+use serde::Serialize;
+use std::fmt::Write;
+
+#[derive(Serialize)]
+pub struct Row {
+    pub name: String,
+    pub count: u64,
+    pub bytes: u64,
+    pub cost_per_month: f64,
+}
+
+#[derive(Serialize)]
+pub struct MetricRow {
+    pub name: String,
+    pub series: u64,
+    pub cost_per_month: f64,
+    pub widest_label: Option<String>,
+    pub widest_label_values: usize,
+}
+
+#[derive(Serialize)]
+pub struct Analysis {
+    pub capture_seconds: f64,
+    pub malformed_lines: u64,
+    pub log_services: Vec<Row>,
+    pub log_patterns: Vec<Row>,
+    pub trace_services: Vec<Row>,
+    pub trace_routes: Vec<Row>,
+    pub metrics: Vec<MetricRow>,
+}
+
+const TOP: usize = 10;
+
+fn top(mut rows: Vec<Row>) -> Vec<Row> {
+    rows.sort_by(|a, b| b.bytes.cmp(&a.bytes).then(a.name.cmp(&b.name)));
+    rows
+}
+
+pub fn analysis(s: &Stats, cfg: &Config) -> Analysis {
+    let f = s.span.monthly();
+    let log = |name: String, count: u64, bytes: u64| Row {
+        name,
+        count,
+        bytes,
+        cost_per_month: Volume { log_bytes: bytes as f64, ..Default::default() }.monthly_logs(&cfg.prices, f),
+    };
+    let patterns = s.logs.patterns.iter().flat_map(|(svc, d)| {
+        d.clusters
+            .iter()
+            .filter(|c| c.low_lines > 0)
+            .map(move |c| (format!("{svc}: {}", c.template()), c.low_lines, c.low_bytes))
+    });
+    let by_route = s.traces.by_route();
+    let mut route_spans = std::collections::BTreeMap::<_, u64>::new();
+    for t in s.traces.traces.values() {
+        for r in &t.entries {
+            *route_spans.entry(r).or_default() += t.spans;
+        }
+    }
+    let trace_cost = |spans: u64, bytes: u64| {
+        Volume { spans: spans as f64, span_bytes: bytes as f64, ..Default::default() }.monthly_traces(&cfg.prices, f)
+    };
+    let mut metrics: Vec<_> = s
+        .metrics
+        .by_name
+        .iter()
+        .map(|(name, m)| MetricRow {
+            name: name.clone(),
+            series: m.billable_series(),
+            cost_per_month: m.billable_series() as f64 / 1000.0 * cfg.prices.per_1k_series_month,
+            widest_label: m.top_label().map(|l| l.0.to_string()),
+            widest_label_values: m.top_label().map_or(0, |l| l.1),
+        })
+        .collect();
+    metrics.sort_by(|a, b| b.series.cmp(&a.series).then(a.name.cmp(&b.name)));
+    Analysis {
+        capture_seconds: s.span.seconds(),
+        malformed_lines: s.read.malformed,
+        log_services: top(s.logs.by_service.iter().map(|(n, v)| log(n.clone(), v.0, v.1)).collect()),
+        log_patterns: top(patterns.map(|(n, c, b)| log(n, c, b)).collect()),
+        trace_services: top(s
+            .traces
+            .by_service
+            .iter()
+            .map(|(n, v)| Row { name: n.clone(), count: v.0, bytes: v.1, cost_per_month: trace_cost(v.0, v.1) })
+            .collect()),
+        trace_routes: top(by_route
+            .iter()
+            .map(|(r, v)| Row {
+                name: format!("{}: {}", r.0, r.1),
+                count: v.0,
+                bytes: v.1,
+                cost_per_month: trace_cost(route_spans[*r], v.1),
+            })
+            .collect()),
+        metrics,
+    }
+}
+
+fn size(b: f64) -> String {
+    match b {
+        b if b >= 1e9 => format!("{:.1} GB", b / 1e9),
+        b if b >= 1e6 => format!("{:.1} MB", b / 1e6),
+        b => format!("{:.1} KB", b / 1e3),
+    }
+}
+
+/// Keeps log text from breaking the table.
+fn cell(s: &str) -> String {
+    let s: String = s.chars().take(90).map(|c| if c.is_control() { ' ' } else { c }).collect();
+    s.replace('|', "\\|")
+}
+
+pub fn warnings(malformed: u64, seconds: f64) -> String {
+    let mut o = String::new();
+    if malformed > 0 {
+        let _ = writeln!(o, "> **Warning:** skipped {malformed} unreadable lines; figures are incomplete.\n");
+    }
+    if seconds < 86400.0 {
+        let _ = writeln!(
+            o,
+            "> Monthly figures are scaled up from {:.1} hours of data. Capture a full day or more for reliable numbers.\n",
+            seconds / 3600.0
+        );
+    }
+    o
+}
+
+impl Analysis {
+    pub fn markdown(&self) -> String {
+        let mut o = String::from("# Telemetry cost\n\n");
+        o.push_str(&warnings(self.malformed_lines, self.capture_seconds));
+        for (title, unit, rows) in [
+            ("Logs by service", "Lines", &self.log_services),
+            ("Log patterns below WARN, outside incidents", "Lines", &self.log_patterns),
+            ("Traces by service", "Spans", &self.trace_services),
+            ("Traces by route (a trace counts once per route it enters)", "Traces", &self.trace_routes),
+        ] {
+            if rows.is_empty() {
+                continue;
+            }
+            let _ = writeln!(o, "## {title}\n\n| Name | {unit} | Size | Cost/month |\n|---|---:|---:|---:|");
+            for r in rows.iter().take(TOP) {
+                let _ = writeln!(
+                    o,
+                    "| {} | {} | {} | {:.2} |",
+                    cell(&r.name),
+                    r.count,
+                    size(r.bytes as f64),
+                    r.cost_per_month
+                );
+            }
+            o.push('\n');
+        }
+        if !self.metrics.is_empty() {
+            o.push_str("## Metrics\n\n| Name | Series | Cost/month | Widest label |\n|---|---:|---:|---|\n");
+            for m in self.metrics.iter().take(TOP) {
+                let label = m
+                    .widest_label
+                    .as_ref()
+                    .map_or(String::new(), |l| format!("{} ({} values)", cell(l), m.widest_label_values));
+                let _ = writeln!(o, "| {} | {} | {:.2} | {label} |", cell(&m.name), m.series, m.cost_per_month);
+            }
+        }
+        o
+    }
+}
+
+pub fn replay_markdown(r: &Replay, seconds: f64) -> String {
+    let mut o = String::from("# Replay\n\n");
+    o.push_str(&warnings(r.malformed_lines, seconds));
+    o.push_str("| | Before | After |\n|---|---:|---:|\n");
+    let (b, a) = (&r.before, &r.after);
+    let _ = writeln!(o, "| Log lines | {:.0} | {:.0} |", b.log_lines, a.log_lines);
+    let _ = writeln!(o, "| Log size | {} | {} |", size(b.log_bytes), size(a.log_bytes));
+    let _ = writeln!(o, "| Spans | {:.0} | {:.0} |", b.spans, a.spans);
+    let _ = writeln!(o, "| Trace size | {} | {} |", size(b.span_bytes), size(a.span_bytes));
+    let _ = writeln!(o, "| Metric series | {:.0} | {:.0} |", b.series, a.series);
+    let _ = writeln!(o, "| Cost/month | {:.2} | {:.2} |\n", r.cost_before, r.cost_after);
+    o.push_str("Costs exclude the span metrics and any archive that the generated config adds.\n\n");
+    for i in &r.incidents {
+        let _ = writeln!(o, "## Incident {}: {}\n", i.id, word(i.verdict));
+        for c in &i.checks {
+            let _ = writeln!(o, "- {}: {} ({})", word(c.verdict), cell(&c.what), c.detail);
+        }
+        o.push('\n');
+    }
+    let _ = writeln!(
+        o,
+        "**{}** {}",
+        word(r.verdict),
+        match (r.verdict, r.incidents.len()) {
+            (_, 0) => "No incidents were supplied, so nothing was tested.".to_string(),
+            (Verdict::Pass, n) =>
+                format!("All evidence survives. This covers only the {n} incident(s) supplied."),
+            (Verdict::Lost, _) => "The policy cuts evidence that responders needed.".to_string(),
+            (Verdict::Unverified, _) => "Some evidence could not be checked.".to_string(),
+        }
+    );
+    o
+}
+
+fn word(v: Verdict) -> &'static str {
+    match v {
+        Verdict::Pass => "PASS",
+        Verdict::Lost => "LOST",
+        Verdict::Unverified => "UNVERIFIED",
+    }
+}

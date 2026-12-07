@@ -1,0 +1,240 @@
+//! The reviewable policy. `collector.rs` and `replay.rs` both work from this model.
+use crate::analyze::{Stats, traces::Trace};
+use crate::config::Config;
+use crate::cost::Volume;
+use crate::ingest::LogLine;
+use crate::usage::Usage;
+use anyhow::{Context, Result, bail};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+    #[serde(default)]
+    pub traces: Option<TracePolicy>,
+    #[serde(default)]
+    pub logs: Vec<LogRule>,
+    #[serde(default)]
+    pub metrics: Vec<MetricRule>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TracePolicy {
+    pub reason: String,
+    #[serde(default)]
+    pub saving_per_month: f64,
+    pub baseline_percent: f64,
+    pub keep_errors: bool,
+    /// Traces that reach a service and last at least this long are kept.
+    #[serde(default)]
+    pub slow: Vec<Slow>,
+    /// Traces entering through any route not listed here are kept. service -> span names
+    pub common_routes: BTreeMap<String, BTreeSet<String>>,
+    /// Traces the Collector must hold in memory while deciding.
+    pub num_traces: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Slow {
+    pub service: String,
+    pub threshold_ms: u64,
+}
+
+/// Applies only to string bodies with a known severity below WARN.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogRule {
+    pub reason: String,
+    #[serde(default)]
+    pub saving_per_month: f64,
+    pub service: String,
+    pub regex: String,
+    pub keep_percent: f64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricRule {
+    pub reason: String,
+    #[serde(default)]
+    pub saving_per_month: f64,
+    pub drop: String,
+}
+
+pub const DECISION_WAIT_SECS: u64 = 30;
+
+impl TracePolicy {
+    /// Probability that a trace is kept.
+    pub fn keep(&self, t: &Trace) -> f64 {
+        let uncommon = t
+            .entries
+            .iter()
+            .any(|(svc, name)| !self.common_routes.get(svc).is_some_and(|names| names.contains(name)));
+        let slow =
+            self.slow.iter().any(|s| t.services.contains(&s.service) && t.duration_ms() >= s.threshold_ms);
+        if (self.keep_errors && t.error) || slow || uncommon { 1.0 } else { self.baseline_percent / 100.0 }
+    }
+}
+
+pub struct Compiled<'a> {
+    pub policy: &'a Policy,
+    logs: Vec<(&'a LogRule, Regex)>,
+    dropped: BTreeSet<&'a str>,
+}
+
+impl Compiled<'_> {
+    pub fn keep_trace(&self, t: &Trace) -> f64 {
+        self.policy.traces.as_ref().map_or(1.0, |p| p.keep(t))
+    }
+    /// Probability that a line is kept. Later rules win, as in the Collector.
+    pub fn keep_log(&self, l: &LogLine) -> f64 {
+        let Some(body) = l.body.filter(|_| l.low_severity()) else { return 1.0 };
+        self.logs
+            .iter()
+            .rev()
+            .find(|(r, re)| r.service == l.service && re.is_match(body))
+            .map_or(1.0, |(r, _)| r.keep_percent / 100.0)
+    }
+    pub fn keep_metric(&self, name: &str) -> bool {
+        !self.dropped.contains(name)
+    }
+}
+
+impl Policy {
+    pub fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading {path:?} (run `observe generate` first?)"))?;
+        serde_yaml_ng::from_str(&text).with_context(|| format!("parsing {path:?}"))
+    }
+
+    pub fn compile(&self) -> Result<Compiled<'_>> {
+        let percent = |p: f64| if (0.0..=100.0).contains(&p) { Ok(()) } else { bail!("{p} is not a percentage") };
+        if let Some(t) = &self.traces {
+            percent(t.baseline_percent)?;
+        }
+        let mut logs = Vec::new();
+        for r in &self.logs {
+            percent(r.keep_percent)?;
+            logs.push((r, Regex::new(&r.regex).with_context(|| format!("log rule {:?}", r.regex))?));
+        }
+        Ok(Compiled { policy: self, logs, dropped: self.metrics.iter().map(|m| m.drop.as_str()).collect() })
+    }
+
+    pub fn propose(s: &Stats, usage: Option<&Usage>, cfg: &Config) -> Self {
+        let monthly = s.span.monthly();
+        Policy {
+            traces: propose_traces(s, cfg, monthly),
+            logs: propose_logs(s, cfg, monthly),
+            metrics: usage.map_or_else(Vec::new, |u| propose_metrics(s, u, cfg)),
+        }
+    }
+}
+
+fn propose_traces(s: &Stats, cfg: &Config, monthly: f64) -> Option<TracePolicy> {
+    let normal: Vec<&Trace> =
+        s.traces.traces.values().filter(|t| !cfg.in_incident(t.start, t.end)).collect();
+    let mut routes = BTreeMap::<_, u64>::new();
+    let mut durations = BTreeMap::<&str, Vec<u64>>::new();
+    for t in &normal {
+        for r in &t.entries {
+            *routes.entry(r).or_default() += 1;
+        }
+        for svc in t.services.iter().filter(|s| !s.is_empty()) {
+            durations.entry(svc).or_default().push(t.duration_ms());
+        }
+    }
+    let mut common = BTreeMap::<String, BTreeSet<String>>::new();
+    for ((svc, name), n) in routes {
+        if !svc.is_empty() && n >= cfg.tuning.common_route_min_traces {
+            common.entry(svc.clone()).or_default().insert(name.clone());
+        }
+    }
+    if common.is_empty() {
+        return None;
+    }
+    let slow = durations
+        .into_iter()
+        .filter(|(_, d)| d.len() >= 100)
+        .map(|(svc, mut d)| {
+            d.sort_unstable();
+            // +1 so that a service whose traces all take the same time is not kept whole.
+            Slow { service: svc.to_string(), threshold_ms: d[d.len() * 99 / 100] + 1 }
+        })
+        .collect();
+    let per_sec = s.traces.traces.len() as f64 / s.span.seconds().max(1.0);
+    let mut p = TracePolicy {
+        reason: String::new(),
+        saving_per_month: 0.0,
+        baseline_percent: cfg.tuning.trace_baseline_percent,
+        keep_errors: true,
+        slow,
+        common_routes: common,
+        // Four times the average load, to leave room for bursts.
+        num_traces: ((per_sec * DECISION_WAIT_SECS as f64 * 4.0) as u64).max(50_000),
+    };
+    let (mut cut, mut kept) = (Volume::default(), 0.0);
+    for t in s.traces.traces.values() {
+        let keep = p.keep(t);
+        kept += keep;
+        cut.spans += t.spans as f64 * (1.0 - keep);
+        cut.span_bytes += t.bytes as f64 * (1.0 - keep);
+    }
+    p.saving_per_month = cut.monthly(&cfg.prices, monthly);
+    p.reason = format!(
+        "keeps errors, slow traces and rare routes plus {}% of the rest: about {:.0} of {} traces",
+        p.baseline_percent,
+        kept,
+        s.traces.traces.len()
+    );
+    Some(p)
+}
+
+fn propose_logs(s: &Stats, cfg: &Config, monthly: f64) -> Vec<LogRule> {
+    let t = &cfg.tuning;
+    let mut out = Vec::new();
+    for (svc, drain) in s.logs.patterns.iter().filter(|(svc, _)| !svc.is_empty()) {
+        for c in &drain.clusters {
+            let share = c.low_bytes as f64 / (s.logs.bytes as f64).max(1.0);
+            if !c.specific() || c.low_lines < t.noisy_log_min_lines.max(1) || share < t.noisy_log_min_share {
+                continue;
+            }
+            let cut = Volume {
+                log_bytes: c.low_bytes as f64 * (1.0 - t.log_keep_percent / 100.0),
+                ..Default::default()
+            };
+            out.push(LogRule {
+                reason: format!("{:?}: {} lines, {:.0}% of log bytes", c.template(), c.low_lines, share * 100.0),
+                saving_per_month: cut.monthly(&cfg.prices, monthly),
+                service: svc.clone(),
+                regex: c.regex(),
+                keep_percent: t.log_keep_percent,
+            });
+        }
+    }
+    out.sort_by(|a, b| b.saving_per_month.total_cmp(&a.saving_per_month));
+    out
+}
+
+fn propose_metrics(s: &Stats, usage: &Usage, cfg: &Config) -> Vec<MetricRule> {
+    let mut out: Vec<_> = s
+        .metrics
+        .by_name
+        .iter()
+        .filter(|(name, m)| !usage.uses(name, &m.unit))
+        .map(|(name, m)| {
+            let series = m.billable_series();
+            MetricRule {
+                reason: format!("{series} series; not in any supplied dashboard or rule"),
+                saving_per_month: Volume { series: series as f64, ..Default::default() }.monthly(&cfg.prices, 1.0),
+                drop: name.clone(),
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| b.saving_per_month.total_cmp(&a.saving_per_month));
+    out
+}
