@@ -191,17 +191,37 @@ fn percent(p: Option<f64>) -> String {
     p.map_or("unknown (no prices)".into(), |p| format!("{p:.1}%"))
 }
 
+fn range(lo: f64, hi: f64, show: impl Fn(f64) -> String) -> String {
+    let (lo, hi) = (show(lo), show(hi));
+    if lo == hi { hi } else { format!("{lo} to {hi}") }
+}
+
+fn not_simulated(r: &Replay) -> String {
+    let mut o = String::new();
+    if !r.not_simulated.is_empty() {
+        o.push_str("**Could not be simulated**, so treated as possibly cutting anything and saving nothing:\n\n");
+        for n in &r.not_simulated {
+            let _ = writeln!(o, "- {}", cell(n));
+        }
+        o.push('\n');
+    }
+    o
+}
+
 pub fn replay_markdown(r: &Replay, seconds: f64, missed: &[String]) -> String {
     let mut o = String::from("# Policy check\n\n");
     o.push_str(&warnings(r.malformed_lines, seconds));
     o.push_str("| | Before | After |\n|---|---:|---:|\n");
-    let (b, a) = (&r.before, &r.after);
-    let _ = writeln!(o, "| Log lines | {:.0} | {:.0} |", b.log_lines, a.log_lines);
-    let _ = writeln!(o, "| Log size | {} | {} |", size(b.log_bytes), size(a.log_bytes));
-    let _ = writeln!(o, "| Spans | {:.0} | {:.0} |", b.spans, a.spans);
-    let _ = writeln!(o, "| Trace size | {} | {} |", size(b.span_bytes), size(a.span_bytes));
-    let _ = writeln!(o, "| Metric series | {:.0} | {:.0} |", b.series, a.series);
-    let _ = writeln!(o, "| Cost/month | {:.2} | {:.2} |\n", r.cost_before, r.cost_after);
+    let (b, a, m) = (&r.before, &r.after, &r.after_min);
+    let count = |x: f64| format!("{x:.0}");
+    let money = |x: f64| format!("{x:.2}");
+    let _ = writeln!(o, "| Log lines | {:.0} | {} |", b.log_lines, range(m.log_lines, a.log_lines, count));
+    let _ = writeln!(o, "| Log size | {} | {} |", size(b.log_bytes), range(m.log_bytes, a.log_bytes, size));
+    let _ = writeln!(o, "| Spans | {:.0} | {} |", b.spans, range(m.spans, a.spans, count));
+    let _ = writeln!(o, "| Trace size | {} | {} |", size(b.span_bytes), range(m.span_bytes, a.span_bytes, size));
+    let _ = writeln!(o, "| Metric series | {:.0} | {} |", b.series, range(m.series, a.series, count));
+    let _ = writeln!(o, "| Cost/month | {:.2} | {} |\n", r.cost_before, range(r.cost_after_min, r.cost_after, money));
+    o.push_str(&not_simulated(r));
     o.push_str("Costs exclude the span metrics and any archive that the generated config adds.\n\n");
     for i in &r.incidents {
         let _ = writeln!(o, "## Incident {}: {}\n", i.id, word(i.verdict));
@@ -247,17 +267,28 @@ pub fn compare_markdown(base: &Replay, cand: &Replay, seconds: f64) -> String {
     let mut o = String::from("# Policy comparison\n\n");
     o.push_str(&warnings(cand.malformed_lines, seconds));
     o.push_str("| | Base | Candidate |\n|---|---:|---:|\n");
-    let (b, c) = (&base.after, &cand.after);
-    let _ = writeln!(o, "| Log lines | {:.0} | {:.0} |", b.log_lines, c.log_lines);
-    let _ = writeln!(o, "| Spans | {:.0} | {:.0} |", b.spans, c.spans);
-    let _ = writeln!(o, "| Metric series | {:.0} | {:.0} |", b.series, c.series);
-    let _ = writeln!(o, "| Cost/month | {:.2} | {:.2} |", base.cost_after, cand.cost_after);
+    type Field = fn(&Replay) -> (f64, f64);
+    let rows: [(&str, Field, usize); 4] = [
+        ("Log lines", |r| (r.after_min.log_lines, r.after.log_lines), 0),
+        ("Spans", |r| (r.after_min.spans, r.after.spans), 0),
+        ("Metric series", |r| (r.after_min.series, r.after.series), 0),
+        ("Cost/month", |r| (r.cost_after_min, r.cost_after), 2),
+    ];
+    for (name, field, digits) in rows {
+        let show = |r: &Replay| range(field(r).0, field(r).1, |x| format!("{x:.digits$}"));
+        let _ = writeln!(o, "| {name} | {} | {} |", show(base), show(cand));
+    }
     let _ = writeln!(
         o,
-        "| Cost reduction | {} | {} |\n",
+        "| Cost reduction, at least | {} | {} |\n",
         percent(base.reduction_percent()),
         percent(cand.reduction_percent())
     );
+    for (name, r) in [("Base", base), ("Candidate", cand)] {
+        if !r.not_simulated.is_empty() {
+            let _ = write!(o, "{name}: {}", not_simulated(r));
+        }
+    }
     let _ = writeln!(o, "- Base: {}\n- Candidate: {}\n", score_line(&base.score), score_line(&cand.score));
     let (worse, better) = changes(base, cand);
     for (title, list) in [("Evidence the candidate loses", &worse), ("Evidence the candidate recovers", &better)] {
@@ -270,7 +301,7 @@ pub fn compare_markdown(base: &Replay, cand: &Replay, seconds: f64) -> String {
         }
     }
     if worse.is_empty() {
-        o.push_str("The candidate loses nothing that the base keeps.\n\n");
+        o.push_str("The candidate is not known to lose anything that the base keeps.\n\n");
     }
     let _ = writeln!(o, "{CAVEAT}");
     o

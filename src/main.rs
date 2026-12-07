@@ -3,8 +3,10 @@ mod collector;
 mod config;
 mod cost;
 mod explain;
+mod import;
 mod ingest;
 mod optimize;
+mod ottl;
 mod policy;
 mod replay;
 mod report;
@@ -67,16 +69,23 @@ enum Command {
     /// Compare two policies, or one against keeping everything.
     /// Exits 0 = no evidence lost, 1 = candidate loses evidence, 2 = error, 3 = unverified
     Compare {
-        /// [BASE] CANDIDATE
+        /// [BASE] CANDIDATE: each a policy.yaml or a Collector config
         #[arg(num_args = 1..=2, required = true)]
         policies: Vec<PathBuf>,
+        /// Collector pipeline to test, if a config has several for one signal
+        #[arg(long)]
+        pipeline: Vec<String>,
     },
     /// Test a policy against past incidents and the limits in observe.toml.
     /// Exits 0 = pass, 1 = evidence lost or limit missed, 2 = error, 3 = unverified
     #[command(visible_alias = "replay")]
     Check {
+        /// A policy.yaml or a Collector config
         #[arg(short, long, default_value = "policy.yaml")]
         policy: PathBuf,
+        /// Collector pipeline to test, if the config has several for one signal
+        #[arg(long)]
+        pipeline: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -101,6 +110,29 @@ fn write_policy(p: &policy::Policy, out: &Path, archive: Option<&str>, force: bo
         bail!("{path:?} already exists (use --force to overwrite)");
     }
     files.iter().try_for_each(|(path, text)| write(path, text, force))
+}
+
+enum Loaded {
+    Policy(policy::Policy),
+    Collector(import::Imported),
+}
+
+impl Loaded {
+    fn read(path: &Path, pipelines: &[String], cfg: &config::Config) -> Result<Self> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading {path:?}"))?;
+        let v: serde_json::Value = serde_yaml_ng::from_str(&text).with_context(|| format!("parsing {path:?}"))?;
+        if import::is_collector_config(&v) {
+            let i = import::Imported::load(&v, pipelines, &cfg.captures);
+            return Ok(Loaded::Collector(i.with_context(|| format!("importing {path:?}"))?));
+        }
+        Ok(Loaded::Policy(policy::Policy::load(path)?))
+    }
+    fn model(&self) -> Result<Box<dyn replay::Model + '_>> {
+        Ok(match self {
+            Loaded::Policy(p) => Box::new(p.compile()?),
+            Loaded::Collector(i) => Box::new(i),
+        })
+    }
 }
 
 fn load_usage(cfg: &config::Config) -> Result<Option<usage::Usage>> {
@@ -166,15 +198,17 @@ fn run(cli: Cli) -> Result<u8> {
             let proven = c.held_out.is_some_and(|s| s.incidents_lost == 0) && !c.replay.has_unverified();
             return Ok(if proven { 0 } else { 3 });
         }
-        Command::Compare { policies } => {
+        Command::Compare { policies, pipeline } => {
             let cfg = config::Config::load(&cli.config)?;
-            let mut loaded = policies.iter().map(|p| policy::Policy::load(p)).collect::<Result<Vec<_>>>()?;
+            let read = |p: &PathBuf| Loaded::read(p, &pipeline, &cfg);
+            let mut loaded = policies.iter().map(read).collect::<Result<Vec<_>>>()?;
             if loaded.len() == 1 {
-                loaded.insert(0, policy::Policy::default());
+                loaded.insert(0, Loaded::Policy(policy::Policy::default()));
             }
-            let compiled = loaded.iter().map(|p| p.compile()).collect::<Result<Vec<_>>>()?;
+            let models = loaded.iter().map(Loaded::model).collect::<Result<Vec<_>>>()?;
+            let models: Vec<&dyn replay::Model> = models.iter().map(|m| &**m).collect();
             let stats = analyze::Stats::collect(&cfg)?;
-            let r = replay::run_all(&stats, &compiled, &cfg)?;
+            let r = replay::run_all(&stats, &models, &cfg)?;
             print!("{}", report::compare_markdown(&r[0], &r[1], stats.span.seconds()));
             return Ok(if !report::changes(&r[0], &r[1]).0.is_empty() {
                 1
@@ -184,12 +218,12 @@ fn run(cli: Cli) -> Result<u8> {
                 0
             });
         }
-        Command::Check { policy, json } => {
+        Command::Check { policy, pipeline, json } => {
             let cfg = config::Config::load(&cli.config)?;
-            let p = policy::Policy::load(&policy)?;
-            let compiled = p.compile()?;
+            let loaded = Loaded::read(&policy, &pipeline, &cfg)?;
+            let model = loaded.model()?;
             let stats = analyze::Stats::collect(&cfg)?;
-            let r = replay::run(&stats, &compiled, &cfg)?;
+            let r = replay::run(&stats, &*model, &cfg)?;
             let missed = r.missed_limits(&cfg)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&r)?);

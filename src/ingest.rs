@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, bail};
 use opentelemetry_proto::tonic::common::v1::{KeyValue, any_value::Value};
 use opentelemetry_proto::tonic::{
-    logs::v1::LogsData, metrics::v1::MetricsData, resource::v1::Resource, trace::v1::TracesData,
+    logs::v1::{LogRecord, LogsData}, metrics::v1::MetricsData, resource::v1::Resource, trace::v1::TracesData,
 };
 use prost::Message;
 use serde::de::IgnoredAny;
@@ -90,6 +90,8 @@ pub struct LogLine<'a> {
     pub body: Option<&'a str>,
     pub time: u64,
     pub bytes: usize,
+    pub record: &'a LogRecord,
+    pub resource: &'a [KeyValue],
 }
 
 impl LogLine<'_> {
@@ -102,13 +104,14 @@ impl LogLine<'_> {
 pub fn each_log(data: &LogsData, mut f: impl FnMut(LogLine)) {
     for rl in &data.resource_logs {
         let service = service(&rl.resource);
+        let resource = rl.resource.as_ref().map_or(&[][..], |r| &r.attributes);
         for r in rl.scope_logs.iter().flat_map(|s| &s.log_records) {
             let body = match r.body.as_ref().and_then(|b| b.value.as_ref()) {
                 Some(Value::StringValue(s)) => Some(s.as_str()),
                 _ => None,
             };
             let time = if r.time_unix_nano != 0 { r.time_unix_nano } else { r.observed_time_unix_nano };
-            f(LogLine { service, severity: r.severity_number, body, time, bytes: r.encoded_len() });
+            f(LogLine { service, severity: r.severity_number, body, time, bytes: r.encoded_len(), record: r, resource });
         }
     }
 }

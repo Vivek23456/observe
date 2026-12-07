@@ -4,6 +4,7 @@ use crate::analyze::{Stats, traces::Trace};
 use crate::config::{Config, Tuning};
 use crate::cost::Volume;
 use crate::ingest::LogLine;
+use crate::replay::{Keep, Model, TraceKeep};
 use crate::usage::Usage;
 use anyhow::{Context, Result, bail};
 use regex::Regex;
@@ -74,6 +75,8 @@ pub enum Rule {
     /// Index into `Policy::logs`.
     Log(usize),
     Metric(String),
+    /// Part of an imported Collector config.
+    Named(usize),
 }
 
 impl TracePolicy {
@@ -116,6 +119,24 @@ impl Compiled<'_> {
     }
 }
 
+impl Model for Compiled<'_> {
+    fn trace(&self, _: &[u8], t: &Trace) -> TraceKeep {
+        let k = self.keep_trace(t);
+        let (spans, bytes) = (t.spans as f64 * k, t.bytes as f64 * k);
+        TraceKeep { keep: Keep::exact(k, Some(Rule::Traces)), spans: (spans, spans), bytes: (bytes, bytes) }
+    }
+    fn log(&self, l: &LogLine) -> Keep {
+        let (k, rule) = self.keep_log(l);
+        Keep::exact(k, rule.map(Rule::Log))
+    }
+    fn metric(&self, name: &str) -> Keep {
+        if self.keep_metric(name) { Keep::all() } else { Keep::exact(0.0, Some(Rule::Metric(name.into()))) }
+    }
+    fn label(&self, rule: &Rule) -> String {
+        self.policy.label(rule)
+    }
+}
+
 impl Policy {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
@@ -145,6 +166,7 @@ impl Policy {
                 format!("log rule {} ({}): {what}", i + 1, r.service)
             }
             Rule::Metric(name) => format!("metric drop {name}"),
+            Rule::Named(_) => String::new(),
         }
     }
 

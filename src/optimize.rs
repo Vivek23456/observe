@@ -6,7 +6,7 @@
 use crate::analyze::Stats;
 use crate::config::{Config, Tuning};
 use crate::policy::{Policy, Rule};
-use crate::replay::{self, Replay, Score, Verdict};
+use crate::replay::{self, Model, Replay, Score, Verdict};
 use crate::usage::Usage;
 use anyhow::{Result, bail};
 use std::collections::BTreeSet;
@@ -71,7 +71,8 @@ pub fn search(stats: &Stats, usage: Option<&Usage>, cfg: &Config) -> Result<Vec<
             .collect();
         let policies: Vec<Policy> = keys.iter().map(|(l, removed)| proposals[*l].without(removed)).collect();
         let compiled = policies.iter().map(Policy::compile).collect::<Result<Vec<_>>>()?;
-        let replays = replay::run_all(stats, &compiled, cfg)?;
+        let models: Vec<&dyn Model> = compiled.iter().map(|c| c as &dyn Model).collect();
+        let replays = replay::run_all(stats, &models, cfg)?;
         if replays[0].cost_before <= 0.0 {
             bail!("optimize needs [prices] in observe.toml, to weigh logs, traces and metrics against each other");
         }
@@ -110,7 +111,6 @@ pub fn search(stats: &Stats, usage: Option<&Usage>, cfg: &Config) -> Result<Vec<
             let v = &variants[level];
             out.push((level, v.removed.iter().map(|r| proposal.label(r)).collect(), held_out));
         }
-        drop(compiled);
         let mut replays: Vec<_> = replays.into_iter().map(Some).collect();
         return Ok(out
             .into_iter()

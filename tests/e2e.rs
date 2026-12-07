@@ -247,3 +247,94 @@ fn explain_shows_effects_and_dangers() {
         assert!(text.contains(want), "missing {want:?} in {text}");
     }
 }
+
+/// Two independent routes to the same answer: our policy, and the Collector config made from it.
+#[test]
+fn imports_its_own_collector_config() {
+    let d = fixture("roundtrip");
+    ok(observe(&d, &["generate"]));
+    let run = |file: &str| -> serde_json::Value {
+        serde_json::from_str(&ok(observe(&d, &["check", "--json", "-p", file]))).unwrap()
+    };
+    let (p, c) = (run("policy.yaml"), run("collector.yaml"));
+    for side in ["after", "after_min"] {
+        for (k, v) in p[side].as_object().unwrap() {
+            let (a, b) = (v.as_f64().unwrap(), c[side][k].as_f64().unwrap());
+            assert!((a - b).abs() < 1e-3, "{side} {k}: policy {a}, collector {b}");
+        }
+    }
+    assert_eq!(c["not_simulated"], serde_json::json!([]));
+    ok(observe(&d, &["compare", "collector.yaml", "policy.yaml"]));
+}
+
+fn collector(d: &Path, processors: &str, traces: &str, logs: &str) {
+    let pipe = |s: &str, p: &str| format!("    {s}: {{receivers: [otlp], processors: [{p}], exporters: [otlp]}}\n");
+    let text = format!(
+        "receivers: {{otlp: }}\nexporters: {{otlp: }}\nprocessors:\n{processors}\nservice:\n  pipelines:\n{}{}{}",
+        pipe("traces", traces), pipe("logs", logs), pipe("metrics", "")
+    );
+    fs::write(d.join("c.yaml"), text).unwrap();
+}
+
+#[test]
+fn imported_config_losing_evidence_is_caught() {
+    let d = fixture("imported");
+    // Looks harmless, but by default it drops every log that has no trace ID.
+    collector(&d, "  probabilistic_sampler: {sampling_percentage: 100}", "", "probabilistic_sampler");
+    let o = observe(&d, &["check", "-p", "c.yaml"]);
+    assert_eq!(o.status.code(), Some(1), "{}", out(&o));
+    assert!(out(&o).contains("cut by probabilistic_sampler: logs without a trace ID"), "{}", out(&o));
+
+    collector(&d, "  filter: {logs: {log_record: ['severity_number < SEVERITY_NUMBER_WARN']}}", "", "filter");
+    let o = observe(&d, &["check", "-p", "c.yaml"]);
+    assert_eq!(o.status.code(), Some(1), "{}", out(&o));
+    assert!(out(&o).contains("cut by filter"), "{}", out(&o));
+
+    let tail = "  tail_sampling: {policies: [{name: e, type: status_code, status_code: {status_codes: [ERROR]}}]}";
+    collector(&d, tail, "tail_sampling", "");
+    let o = observe(&d, &["check", "-p", "c.yaml"]);
+    // The errorless slow trace goes; the failing ones stay.
+    assert_eq!(out(&o).matches("  - cut by tail_sampling").count(), 1, "{}", out(&o));
+    let slow = tail.replace("policies: [", "policies: [{name: s, type: latency, latency: {threshold_ms: 1000}}, ");
+    collector(&d, &slow, "tail_sampling", "");
+    ok(observe(&d, &["check", "-p", "c.yaml"]));
+}
+
+#[test]
+fn what_cannot_be_simulated_never_passes() {
+    let d = fixture("opaque");
+    collector(&d, "  mystery: {}", "mystery", "mystery");
+    let o = observe(&d, &["check", "-p", "c.yaml"]);
+    assert_eq!(o.status.code(), Some(3), "{}", out(&o));
+    assert!(out(&o).contains("- traces: processor mystery"), "{}", out(&o));
+    assert!(out(&o).contains("| Spans | 7998 | 0 to 7998 |"), "{}", out(&o));
+    assert!(out(&o).contains("Cost reduction: 0.0%"), "{}", out(&o));
+
+    // A rate limit may save a trace, but cannot be relied on to; a rule that does keep it still counts.
+    let tail = "  tail_sampling: {policies: [{name: r, type: rate_limiting, rate_limiting: {spans_per_second: 5}}, {name: e, type: status_code, status_code: {status_codes: [ERROR]}}]}";
+    collector(&d, tail, "tail_sampling", "");
+    let o = observe(&d, &["check", "-p", "c.yaml"]);
+    assert_eq!(o.status.code(), Some(3), "{}", out(&o));
+    assert_eq!(out(&o).matches("UNVERIFIED: trace").count(), 1, "{}", out(&o));
+    assert_eq!(out(&o).matches("PASS: trace").count(), 2, "{}", out(&o));
+
+    // A condition on a field that another processor may have changed.
+    let p = "  transform: {log_statements: ['replace_pattern(log.body, \"a\", \"b\")']}\n  filter: {logs: {log_record: ['body == \"x\"']}}";
+    collector(&d, p, "", "transform, filter");
+    assert_eq!(observe(&d, &["check", "-p", "c.yaml"]).status.code(), Some(3));
+    collector(&d, p, "", "filter, transform");
+    ok(observe(&d, &["check", "-p", "c.yaml"]));
+}
+
+#[test]
+fn several_pipelines_need_a_choice() {
+    let d = fixture("pipelines");
+    collector(&d, "  filter: {logs: {log_record: ['true']}}", "", "");
+    let text = fs::read_to_string(d.join("c.yaml")).unwrap();
+    fs::write(d.join("c.yaml"), text + "    logs/b: {receivers: [otlp], processors: [filter], exporters: [otlp]}\n").unwrap();
+    let code = |args: &[&str]| observe(&d, &[&["check", "-p", "c.yaml"], args].concat()).status.code();
+    assert_eq!(code(&[]), Some(3));
+    assert_eq!(code(&["--pipeline", "logs"]), Some(0));
+    assert_eq!(code(&["--pipeline", "logs/b"]), Some(1));
+    assert_eq!(code(&["--pipeline", "nope"]), Some(2));
+}

@@ -8,7 +8,7 @@ Sampling and filtering cut observability bills, but can throw away what explains
 
 ```sh
 cargo build --release
-cargo run --release --example gen_fixture -- fixture   # synthetic data with one incident
+cargo run --release --example gen_fixture -- fixture   # synthetic data with three incidents
 cd fixture
 ../target/release/observe analyze
 ../target/release/observe optimize --reduce 40   # writes policy.yaml and collector.yaml
@@ -49,6 +49,27 @@ cd fixture
        metrics: [db.pool.active]  # OTLP name
    ```
 4. Run `optimize --reduce 40`, review `policy.yaml`, then `check`. After editing the policy, run `render` to rebuild `collector.yaml`.
+
+## Test the Collector config you already have
+
+```sh
+observe check -p otelcol.yaml                  # would it have kept your evidence?
+observe compare otelcol.yaml policy.yaml       # is a proposed policy better?
+```
+
+The capture must be the data going **into** that Collector. If it has several pipelines for a signal, pick one with `--pipeline traces/main`.
+
+| Simulated | Detail |
+|---|---|
+| `tail_sampling` | `always_sample`, `and`, `boolean_attribute`, `drop`, `latency`, `numeric_attribute`, `ottl_condition`, `probabilistic`, `span_count`, `status_code`, `string_attribute` |
+| `filter` | Span, log and metric conditions, and metric name lists |
+| `probabilistic_sampler` | Traces and logs |
+| `transform`, `attributes`, `resource` | Tracks which fields change; conditions on those fields cannot be judged, except simple log attributes |
+| OTTL conditions | Comparisons, `and`/`or`/`not`, `IsMatch`, `IsString`, `IsRootSpan` |
+
+Anything else is listed as "could not be simulated". It is then assumed to save nothing and possibly lose anything, so it can never produce a pass. Behavior was measured on Collector contrib 0.140; other versions may differ.
+
+**A trap this catches:** by default `probabilistic_sampler` drops every log without a trace ID, even at 100%. Set `fail_closed: false` to keep them.
 
 ## Commands
 
@@ -95,7 +116,7 @@ Keep captures in private storage, not in the repository:
 ## Limits
 
 - Results cover only the incidents you supplied. They do not guarantee future ones.
-- `compare` reads `observe` policies, not existing Collector configs.
+- `explain` and `render` work on `observe` policies only, not imported Collector configs. Imported configs must be a single file.
 - A metric counts as unused if no supplied dashboard or rule names it. Ad hoc queries, SLO tools and autoscalers are invisible unless you include their files.
 - Wide metric labels are reported but not removed: doing that to cumulative metrics can produce wrong values.
 - Sizes are OTLP protobuf bytes, so your vendor's bill may differ. Savings exclude the cost of added span metrics and any archive.
@@ -107,5 +128,6 @@ Keep captures in private storage, not in the repository:
 ```sh
 cargo test
 cargo build --release && python3 scripts/verify_collector.py   # compares the simulator with a real Collector in Docker
+python3 scripts/verify_import.py                               # the same for imported configs
 ```
 # observe
