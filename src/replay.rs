@@ -1,13 +1,13 @@
-//! Simulates a policy over a capture and checks that incident evidence survives.
+//! Simulates policies over a capture and checks that incident evidence survives.
 //! Uses keep probabilities rather than dice rolls, so the result is repeatable.
 use crate::analyze::{Stats, logs::Drain};
-use crate::config::Config;
+use crate::config::{Config, Incident};
 use crate::cost::Volume;
 use crate::ingest::{self, Batch};
-use crate::policy::Compiled;
-use anyhow::Result;
+use crate::policy::{Compiled, Rule};
+use anyhow::{Result, bail};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A sampled group counts as surviving if at least one example does with this probability.
 const CONFIDENCE: f64 = 0.999;
@@ -25,6 +25,10 @@ pub struct Check {
     pub what: String,
     pub verdict: Verdict,
     pub detail: String,
+    /// The rules responsible, when evidence is lost.
+    pub lost_to: Vec<String>,
+    #[serde(skip)]
+    pub rules: BTreeSet<Rule>,
 }
 
 #[derive(Serialize)]
@@ -34,9 +38,41 @@ pub struct IncidentResult {
     pub checks: Vec<Check>,
 }
 
+#[derive(Serialize, Default, Clone, Copy)]
+pub struct Score {
+    pub kept: usize,
+    /// Excludes unverified items, which never count as kept.
+    pub checked: usize,
+    pub unverified: usize,
+    pub incidents_pass: usize,
+    pub incidents_lost: usize,
+    pub incidents_unverified: usize,
+}
+
+impl Score {
+    pub fn add(&mut self, i: &IncidentResult) {
+        for c in &i.checks {
+            match c.verdict {
+                Verdict::Pass => (self.kept, self.checked) = (self.kept + 1, self.checked + 1),
+                Verdict::Lost => self.checked += 1,
+                Verdict::Unverified => self.unverified += 1,
+            }
+        }
+        match i.verdict {
+            Verdict::Pass => self.incidents_pass += 1,
+            Verdict::Lost => self.incidents_lost += 1,
+            Verdict::Unverified => self.incidents_unverified += 1,
+        }
+    }
+    pub fn percent(&self) -> Option<f64> {
+        (self.checked > 0).then(|| 100.0 * self.kept as f64 / self.checked as f64)
+    }
+}
+
 #[derive(Serialize)]
 pub struct Replay {
     pub verdict: Verdict,
+    pub score: Score,
     pub before: Volume,
     pub after: Volume,
     pub cost_before: f64,
@@ -45,33 +81,77 @@ pub struct Replay {
     pub incidents: Vec<IncidentResult>,
 }
 
-/// Matching lines seen, and the probability that every one of them is cut.
+impl Replay {
+    /// Cost reduction; None without prices.
+    pub fn reduction_percent(&self) -> Option<f64> {
+        (self.cost_before > 0.0).then(|| 100.0 * (1.0 - self.cost_after / self.cost_before))
+    }
+
+    /// Limits in observe.toml that this policy misses.
+    pub fn missed_limits(&self, cfg: &Config) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        let l = &cfg.limits;
+        if let Some(p) = self.score.percent().filter(|p| *p < l.min_evidence_percent) {
+            out.push(format!("evidence kept is {p:.1}%, below the {}% limit", l.min_evidence_percent));
+        }
+        if let Some(min) = l.min_reduction_percent {
+            match self.reduction_percent() {
+                None => bail!("min_reduction_percent needs [prices] in observe.toml"),
+                Some(p) if p < min => out.push(format!("cost reduction is {p:.1}%, below the {min}% limit")),
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn has_unverified(&self) -> bool {
+        self.incidents.is_empty() || self.score.unverified > 0
+    }
+}
+
+/// Matching lines seen, the probability that every one is cut, and the rules that could cut them.
 struct Group {
     lines: u64,
     all_cut: f64,
+    rules: BTreeSet<usize>,
 }
 
 impl Default for Group {
     fn default() -> Self {
-        Group { lines: 0, all_cut: 1.0 }
+        Group { lines: 0, all_cut: 1.0, rules: BTreeSet::new() }
     }
 }
 
 impl Group {
-    fn add(&mut self, keep: f64) {
+    fn add(&mut self, (keep, rule): (f64, Option<usize>)) {
         self.lines += 1;
         self.all_cut *= 1.0 - keep;
+        if keep < 1.0 {
+            self.rules.extend(rule);
+        }
     }
-    fn check(&self, what: String) -> Check {
+    fn check(&self, what: String, policy: &Compiled) -> Check {
         let survive = 1.0 - self.all_cut;
-        let (verdict, detail) = if self.lines == 0 {
-            (Verdict::Unverified, "not in the capture".into())
+        if self.lines == 0 {
+            check(what, Verdict::Unverified, "not in the capture")
         } else if survive >= CONFIDENCE {
-            (Verdict::Pass, format!("{} lines, at least one kept", self.lines))
+            check(what, Verdict::Pass, format!("{} lines, at least one kept", self.lines))
         } else {
-            (Verdict::Lost, format!("{} lines, only {:.1}% likely to keep one", self.lines, survive * 100.0))
-        };
-        Check { what, verdict, detail }
+            let detail = format!("{} lines, only {:.1}% likely to keep one", self.lines, survive * 100.0);
+            check(what, Verdict::Lost, detail).to(policy, self.rules.iter().map(|i| Rule::Log(*i)).collect())
+        }
+    }
+}
+
+fn check(what: String, verdict: Verdict, detail: impl Into<String>) -> Check {
+    Check { what, verdict, detail: detail.into(), lost_to: Vec::new(), rules: BTreeSet::new() }
+}
+
+impl Check {
+    fn to(mut self, policy: &Compiled, rules: BTreeSet<Rule>) -> Self {
+        self.lost_to = rules.iter().map(|r| policy.policy.label(r)).collect();
+        self.rules = rules;
+        self
     }
 }
 
@@ -91,27 +171,42 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
 }
 
+/// One group per policy.
+type Groups = Vec<Group>;
+
 #[derive(Default)]
 struct IncidentLogs {
-    evidence: Vec<Group>,
-    new: BTreeMap<String, (Drain, Vec<Group>)>,
+    evidence: Vec<Groups>,
+    new: BTreeMap<String, (Drain, Vec<Groups>)>,
 }
 
 pub fn run(stats: &Stats, policy: &Compiled, cfg: &Config) -> Result<Replay> {
-    let (mut before, mut after) = (Volume::default(), Volume::default());
+    Ok(run_all(stats, std::slice::from_ref(policy), cfg)?.remove(0))
+}
+
+/// Replays several policies in one pass over the logs. Every result lists the same
+/// incidents and checks in the same order.
+pub fn run_all(stats: &Stats, policies: &[Compiled], cfg: &Config) -> Result<Vec<Replay>> {
+    let groups = || policies.iter().map(|_| Group::default()).collect::<Groups>();
+    let mut before = Volume::default();
+    let mut after = vec![Volume::default(); policies.len()];
 
     for t in stats.traces.traces.values() {
-        let keep = policy.keep_trace(t);
         before.spans += t.spans as f64;
         before.span_bytes += t.bytes as f64;
-        after.spans += t.spans as f64 * keep;
-        after.span_bytes += t.bytes as f64 * keep;
+        for (p, after) in policies.iter().zip(&mut after) {
+            let keep = p.keep_trace(t);
+            after.spans += t.spans as f64 * keep;
+            after.span_bytes += t.bytes as f64 * keep;
+        }
     }
     for (name, m) in &stats.metrics.by_name {
         let n = m.billable_series() as f64;
         before.series += n;
-        if policy.keep_metric(name) {
-            after.series += n;
+        for (p, after) in policies.iter().zip(&mut after) {
+            if p.keep_metric(name) {
+                after.series += n;
+            }
         }
     }
 
@@ -119,7 +214,7 @@ pub fn run(stats: &Stats, policy: &Compiled, cfg: &Config) -> Result<Replay> {
         .incidents
         .iter()
         .map(|i| IncidentLogs {
-            evidence: i.evidence.logs.iter().map(|_| Group::default()).collect(),
+            evidence: i.evidence.logs.iter().map(|_| groups()).collect(),
             ..Default::default()
         })
         .collect();
@@ -127,88 +222,104 @@ pub fn run(stats: &Stats, policy: &Compiled, cfg: &Config) -> Result<Replay> {
     ingest::read(&cfg.captures, |b| {
         let Batch::Logs(data) = b else { return };
         ingest::each_log(&data, |l| {
-            let keep = policy.keep_log(&l);
+            let keeps: Vec<_> = policies.iter().map(|p| p.keep_log(&l)).collect();
             before.log_lines += 1.0;
             before.log_bytes += l.bytes as f64;
-            after.log_lines += keep;
-            after.log_bytes += l.bytes as f64 * keep;
+            for (after, (keep, _)) in after.iter_mut().zip(&keeps) {
+                after.log_lines += keep;
+                after.log_bytes += l.bytes as f64 * keep;
+            }
             let Some(body) = l.body else { return };
+            let add = |g: &mut Groups| g.iter_mut().zip(&keeps).for_each(|(g, k)| g.add(*k));
             for (inc, state) in cfg.incidents.iter().zip(&mut logs) {
                 if !inc.overlaps(l.time, l.time) {
                     continue;
                 }
                 for (needle, g) in inc.evidence.logs.iter().zip(&mut state.evidence) {
                     if body.contains(needle.as_str()) {
-                        g.add(keep);
+                        add(g);
                     }
                 }
                 let known = stats.logs.patterns.get(l.service).is_some_and(|d| d.find(body).is_some());
                 if known || !inc.covers_service(l.service) {
                     continue;
                 }
-                let (drain, groups) = state.new.entry(l.service.to_string()).or_default();
+                let (drain, clusters) = state.new.entry(l.service.to_string()).or_default();
                 if let Some(i) = drain.insert(body) {
-                    if i == groups.len() {
-                        groups.push(Group::default());
+                    if i == clusters.len() {
+                        clusters.push(groups());
                     }
-                    groups[i].add(keep);
+                    add(&mut clusters[i]);
                 }
             }
         });
     })?;
 
-    let mut incidents = Vec::new();
-    for (inc, state) in cfg.incidents.iter().zip(&logs) {
-        let mut checks = Vec::new();
-        for id in &inc.evidence.traces {
-            let found = decode_hex(id).and_then(|k| stats.traces.traces.get(&k));
-            let (verdict, detail) = match found.map(|t| policy.keep_trace(t)) {
-                None => (Verdict::Unverified, "not in the capture".into()),
-                Some(k) if k >= 1.0 => (Verdict::Pass, "always kept".into()),
-                Some(k) => (Verdict::Lost, format!("only {:.0}% likely to be kept", k * 100.0)),
-            };
-            checks.push(Check { what: format!("trace {id}"), verdict, detail });
-        }
-        for name in &inc.evidence.metrics {
-            let (verdict, detail) = if !stats.metrics.by_name.contains_key(name) {
-                (Verdict::Unverified, "not in the capture")
-            } else if policy.keep_metric(name) {
-                (Verdict::Pass, "kept")
-            } else {
-                (Verdict::Lost, "dropped by the policy")
-            };
-            checks.push(Check { what: format!("metric {name}"), verdict, detail: detail.into() });
-        }
-        for (needle, g) in inc.evidence.logs.iter().zip(&state.evidence) {
-            checks.push(g.check(format!("log {needle:?}")));
-        }
-        for (svc, (drain, groups)) in &state.new {
-            for (c, g) in drain.clusters.iter().zip(groups) {
-                checks.push(g.check(format!("new log pattern in {svc}: {:?}", c.template())));
-            }
-        }
-        let mut verdict = worst(checks.iter().map(|c| c.verdict));
-        if inc.evidence.is_empty() && verdict == Verdict::Pass {
-            verdict = Verdict::Unverified;
-            checks.push(Check {
-                what: "responder evidence".into(),
-                verdict,
-                detail: "none listed in incidents.yaml".into(),
-            });
-        }
-        incidents.push(IncidentResult { id: inc.id.clone(), verdict, checks });
-    }
-
-    let verdict =
-        if incidents.is_empty() { Verdict::Unverified } else { worst(incidents.iter().map(|i| i.verdict)) };
     let factor = stats.span.monthly();
-    Ok(Replay {
-        verdict,
-        cost_before: before.monthly(&cfg.prices, factor),
-        cost_after: after.monthly(&cfg.prices, factor),
-        before,
-        after,
-        malformed_lines: stats.read.malformed,
-        incidents,
-    })
+    Ok(policies
+        .iter()
+        .enumerate()
+        .map(|(n, p)| {
+            let incidents: Vec<_> = cfg
+                .incidents
+                .iter()
+                .zip(&logs)
+                .map(|(inc, state)| incident(stats, inc, state, p, n))
+                .collect();
+            let verdict = if incidents.is_empty() {
+                Verdict::Unverified
+            } else {
+                worst(incidents.iter().map(|i| i.verdict))
+            };
+            let mut score = Score::default();
+            incidents.iter().for_each(|i| score.add(i));
+            Replay {
+                verdict,
+                score,
+                cost_before: before.monthly(&cfg.prices, factor),
+                cost_after: after[n].monthly(&cfg.prices, factor),
+                before,
+                after: after[n],
+                malformed_lines: stats.read.malformed,
+                incidents,
+            }
+        })
+        .collect())
+}
+
+fn incident(stats: &Stats, inc: &Incident, state: &IncidentLogs, policy: &Compiled, n: usize) -> IncidentResult {
+    let mut checks = Vec::new();
+    for id in &inc.evidence.traces {
+        let what = format!("trace {id}");
+        let found = decode_hex(id).and_then(|k| stats.traces.traces.get(&k));
+        checks.push(match found.map(|t| policy.keep_trace(t)) {
+            None => check(what, Verdict::Unverified, "not in the capture"),
+            Some(k) if k >= 1.0 => check(what, Verdict::Pass, "always kept"),
+            Some(k) => check(what, Verdict::Lost, format!("only {:.0}% likely to be kept", k * 100.0))
+                .to(policy, [Rule::Traces].into()),
+        });
+    }
+    for name in &inc.evidence.metrics {
+        let what = format!("metric {name}");
+        checks.push(if !stats.metrics.by_name.contains_key(name) {
+            check(what, Verdict::Unverified, "not in the capture")
+        } else if policy.keep_metric(name) {
+            check(what, Verdict::Pass, "kept")
+        } else {
+            check(what, Verdict::Lost, "dropped by the policy").to(policy, [Rule::Metric(name.clone())].into())
+        });
+    }
+    for (needle, g) in inc.evidence.logs.iter().zip(&state.evidence) {
+        checks.push(g[n].check(format!("log {needle:?}"), policy));
+    }
+    for (svc, (drain, clusters)) in &state.new {
+        for (c, g) in drain.clusters.iter().zip(clusters) {
+            checks.push(g[n].check(format!("new log pattern in {svc}: {:?}", c.template()), policy));
+        }
+    }
+    if inc.evidence.is_empty() {
+        let detail = "none listed in incidents.yaml";
+        checks.push(check("responder evidence".into(), Verdict::Unverified, detail));
+    }
+    IncidentResult { id: inc.id.clone(), verdict: worst(checks.iter().map(|c| c.verdict)), checks }
 }

@@ -2,7 +2,8 @@
 use crate::analyze::Stats;
 use crate::config::Config;
 use crate::cost::Volume;
-use crate::replay::{Replay, Verdict};
+use crate::optimize::Candidate;
+use crate::replay::{Replay, Score, Verdict};
 use serde::Serialize;
 use std::fmt::Write;
 
@@ -111,7 +112,7 @@ fn size(b: f64) -> String {
 }
 
 /// Keeps log text from breaking the table.
-fn cell(s: &str) -> String {
+pub fn cell(s: &str) -> String {
     let s: String = s.chars().take(90).map(|c| if c.is_control() { ' ' } else { c }).collect();
     s.replace('|', "\\|")
 }
@@ -171,8 +172,27 @@ impl Analysis {
     }
 }
 
-pub fn replay_markdown(r: &Replay, seconds: f64) -> String {
-    let mut o = String::from("# Replay\n\n");
+pub const CAVEAT: &str = "Results cover only the incidents supplied; they do not guarantee future ones.";
+
+pub fn score_line(s: &Score) -> String {
+    match s.percent() {
+        None => "No evidence could be checked.".into(),
+        Some(p) => {
+            let extra = if s.unverified > 0 { format!(", {} unverified", s.unverified) } else { String::new() };
+            format!(
+                "Kept {} of {} checked items ({p:.1}%){extra}. Incidents: {} pass, {} lost, {} unverified.",
+                s.kept, s.checked, s.incidents_pass, s.incidents_lost, s.incidents_unverified
+            )
+        }
+    }
+}
+
+fn percent(p: Option<f64>) -> String {
+    p.map_or("unknown (no prices)".into(), |p| format!("{p:.1}%"))
+}
+
+pub fn replay_markdown(r: &Replay, seconds: f64, missed: &[String]) -> String {
+    let mut o = String::from("# Policy check\n\n");
     o.push_str(&warnings(r.malformed_lines, seconds));
     o.push_str("| | Before | After |\n|---|---:|---:|\n");
     let (b, a) = (&r.before, &r.after);
@@ -187,21 +207,129 @@ pub fn replay_markdown(r: &Replay, seconds: f64) -> String {
         let _ = writeln!(o, "## Incident {}: {}\n", i.id, word(i.verdict));
         for c in &i.checks {
             let _ = writeln!(o, "- {}: {} ({})", word(c.verdict), cell(&c.what), c.detail);
+            for l in &c.lost_to {
+                let _ = writeln!(o, "  - cut by {}", cell(l));
+            }
         }
         o.push('\n');
     }
+    let _ = writeln!(o, "{}\n\nCost reduction: {}\n", score_line(&r.score), percent(r.reduction_percent()));
+    for m in missed {
+        let _ = writeln!(o, "**Limit missed:** {m}\n");
+    }
+    if missed.is_empty() && r.verdict == Verdict::Lost {
+        o.push_str("Some evidence is lost, but within the limits in observe.toml.\n\n");
+    }
+    let _ = writeln!(o, "**{}** {CAVEAT}", word(r.verdict));
+    o
+}
+
+/// Checks that pass under `base` but not under `candidate`, and the reverse.
+pub fn changes<'a>(base: &'a Replay, candidate: &'a Replay) -> (Vec<String>, Vec<String>) {
+    let (mut worse, mut better) = (Vec::new(), Vec::new());
+    for (bi, ci) in base.incidents.iter().zip(&candidate.incidents) {
+        for (b, c) in bi.checks.iter().zip(&ci.checks) {
+            let line = format!("{}: {}", ci.id, cell(&c.what));
+            match (b.verdict, c.verdict) {
+                (Verdict::Pass, Verdict::Lost) => {
+                    let by: Vec<_> = c.lost_to.iter().map(|l| cell(l)).collect();
+                    worse.push(format!("{line}, cut by {}", by.join("; ")));
+                }
+                (Verdict::Lost, Verdict::Pass) => better.push(line),
+                _ => {}
+            }
+        }
+    }
+    (worse, better)
+}
+
+pub fn compare_markdown(base: &Replay, cand: &Replay, seconds: f64) -> String {
+    let mut o = String::from("# Policy comparison\n\n");
+    o.push_str(&warnings(cand.malformed_lines, seconds));
+    o.push_str("| | Base | Candidate |\n|---|---:|---:|\n");
+    let (b, c) = (&base.after, &cand.after);
+    let _ = writeln!(o, "| Log lines | {:.0} | {:.0} |", b.log_lines, c.log_lines);
+    let _ = writeln!(o, "| Spans | {:.0} | {:.0} |", b.spans, c.spans);
+    let _ = writeln!(o, "| Metric series | {:.0} | {:.0} |", b.series, c.series);
+    let _ = writeln!(o, "| Cost/month | {:.2} | {:.2} |", base.cost_after, cand.cost_after);
     let _ = writeln!(
         o,
-        "**{}** {}",
-        word(r.verdict),
-        match (r.verdict, r.incidents.len()) {
-            (_, 0) => "No incidents were supplied, so nothing was tested.".to_string(),
-            (Verdict::Pass, n) =>
-                format!("All evidence survives. This covers only the {n} incident(s) supplied."),
-            (Verdict::Lost, _) => "The policy cuts evidence that responders needed.".to_string(),
-            (Verdict::Unverified, _) => "Some evidence could not be checked.".to_string(),
-        }
+        "| Cost reduction | {} | {} |\n",
+        percent(base.reduction_percent()),
+        percent(cand.reduction_percent())
     );
+    let _ = writeln!(o, "- Base: {}\n- Candidate: {}\n", score_line(&base.score), score_line(&cand.score));
+    let (worse, better) = changes(base, cand);
+    for (title, list) in [("Evidence the candidate loses", &worse), ("Evidence the candidate recovers", &better)] {
+        if !list.is_empty() {
+            let _ = writeln!(o, "## {title}\n");
+            list.iter().for_each(|l| {
+                let _ = writeln!(o, "- {l}");
+            });
+            o.push('\n');
+        }
+    }
+    if worse.is_empty() {
+        o.push_str("The candidate loses nothing that the base keeps.\n\n");
+    }
+    let _ = writeln!(o, "{CAVEAT}");
+    o
+}
+
+pub fn optimize_markdown(candidates: &[Candidate], chosen: Option<usize>, target: f64) -> String {
+    let mut o = String::from("# Candidate policies, mildest first\n\n");
+    o.push_str("| Keeps | Cost cut | Evidence kept | Held-out evidence kept | Rules removed |\n|---:|---:|---:|---:|---:|\n");
+    let frac = |s: &Score| format!("{}/{}", s.kept, s.checked);
+    for (i, c) in candidates.iter().enumerate() {
+        let mark = if chosen == Some(i) { " (chosen)" } else { "" };
+        let held = c.held_out.as_ref().map_or("not tested".into(), frac);
+        let _ = writeln!(
+            o,
+            "| {}%{mark} | {:.1}% | {} | {held} | {} |",
+            c.keep_percent,
+            c.reduction(),
+            frac(&c.replay.score),
+            c.removed.len()
+        );
+    }
+    o.push('\n');
+    let Some(c) = chosen.map(|i| &candidates[i]) else {
+        let best = candidates.iter().map(Candidate::reduction).fold(0.0, f64::max);
+        let _ = writeln!(
+            o,
+            "**No safe policy reaches {target}%.** The largest cut that keeps the evidence is {best:.1}%. Nothing was written."
+        );
+        return o;
+    };
+    for r in &c.removed {
+        let _ = writeln!(o, "- Removed, because it lost evidence: {}", cell(r));
+    }
+    if !c.removed.is_empty() {
+        o.push('\n');
+    }
+    match &c.held_out {
+        None => o.push_str(
+            "**Not independently tested.** The policy was tuned on these incidents, so passing them proves little. \
+             Supply at least three incidents with evidence.\n\n",
+        ),
+        Some(s) if s.incidents_lost > 0 => {
+            let _ = writeln!(
+                o,
+                "**Tuned to these incidents.** Without seeing them in advance, it would have lost evidence in {} of {}. \
+                 Expect the same for new ones.\n",
+                s.incidents_lost,
+                s.incidents_lost + s.incidents_pass
+            );
+        }
+        Some(s) => {
+            let _ = writeln!(
+                o,
+                "Independently tested: each of {} incidents passed against a policy tuned without it.\n",
+                s.incidents_pass
+            );
+        }
+    }
+    let _ = writeln!(o, "{CAVEAT}");
     o
 }
 

@@ -1,6 +1,7 @@
 //! The reviewable policy. `collector.rs` and `replay.rs` both work from this model.
+pub use crate::analyze::traces::DECISION_WAIT_SECS;
 use crate::analyze::{Stats, traces::Trace};
-use crate::config::Config;
+use crate::config::{Config, Tuning};
 use crate::cost::Volume;
 use crate::ingest::LogLine;
 use crate::usage::Usage;
@@ -10,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     #[serde(default)]
@@ -21,7 +22,7 @@ pub struct Policy {
     pub metrics: Vec<MetricRule>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct TracePolicy {
     pub reason: String,
@@ -38,7 +39,7 @@ pub struct TracePolicy {
     pub num_traces: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Slow {
     pub service: String,
@@ -46,7 +47,7 @@ pub struct Slow {
 }
 
 /// Applies only to string bodies with a known severity below WARN.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct LogRule {
     pub reason: String,
@@ -57,7 +58,7 @@ pub struct LogRule {
     pub keep_percent: f64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct MetricRule {
     pub reason: String,
@@ -66,11 +67,19 @@ pub struct MetricRule {
     pub drop: String,
 }
 
-pub const DECISION_WAIT_SECS: u64 = 30;
+/// Names one rule within a policy.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Rule {
+    Traces,
+    /// Index into `Policy::logs`.
+    Log(usize),
+    Metric(String),
+}
 
 impl TracePolicy {
     /// Probability that a trace is kept.
     pub fn keep(&self, t: &Trace) -> f64 {
+        let t = t.at_decision();
         let uncommon = t
             .entries
             .iter()
@@ -91,14 +100,16 @@ impl Compiled<'_> {
     pub fn keep_trace(&self, t: &Trace) -> f64 {
         self.policy.traces.as_ref().map_or(1.0, |p| p.keep(t))
     }
-    /// Probability that a line is kept. Later rules win, as in the Collector.
-    pub fn keep_log(&self, l: &LogLine) -> f64 {
-        let Some(body) = l.body.filter(|_| l.low_severity()) else { return 1.0 };
+    /// Probability that a line is kept, and the log rule that decides.
+    /// Later rules win, as in the Collector.
+    pub fn keep_log(&self, l: &LogLine) -> (f64, Option<usize>) {
+        let Some(body) = l.body.filter(|_| l.low_severity()) else { return (1.0, None) };
         self.logs
             .iter()
+            .enumerate()
             .rev()
-            .find(|(r, re)| r.service == l.service && re.is_match(body))
-            .map_or(1.0, |(r, _)| r.keep_percent / 100.0)
+            .find(|(_, (r, re))| r.service == l.service && re.is_match(body))
+            .map_or((1.0, None), |(i, (r, _))| (r.keep_percent / 100.0, Some(i)))
     }
     pub fn keep_metric(&self, name: &str) -> bool {
         !self.dropped.contains(name)
@@ -125,22 +136,48 @@ impl Policy {
         Ok(Compiled { policy: self, logs, dropped: self.metrics.iter().map(|m| m.drop.as_str()).collect() })
     }
 
-    pub fn propose(s: &Stats, usage: Option<&Usage>, cfg: &Config) -> Self {
+    pub fn label(&self, rule: &Rule) -> String {
+        match rule {
+            Rule::Traces => "trace sampling".into(),
+            Rule::Log(i) => {
+                let r = &self.logs[*i];
+                let what = if r.reason.is_empty() { &r.regex } else { &r.reason };
+                format!("log rule {} ({}): {what}", i + 1, r.service)
+            }
+            Rule::Metric(name) => format!("metric drop {name}"),
+        }
+    }
+
+    pub fn without(&self, rules: &BTreeSet<Rule>) -> Policy {
+        let mut p = self.clone();
+        if rules.contains(&Rule::Traces) {
+            p.traces = None;
+        }
+        let mut i = 0;
+        p.logs.retain(|_| {
+            i += 1;
+            !rules.contains(&Rule::Log(i - 1))
+        });
+        p.metrics.retain(|m| !rules.contains(&Rule::Metric(m.drop.clone())));
+        p
+    }
+
+    pub fn propose(s: &Stats, usage: Option<&Usage>, cfg: &Config, tuning: &Tuning) -> Self {
         let monthly = s.span.monthly();
         Policy {
-            traces: propose_traces(s, cfg, monthly),
-            logs: propose_logs(s, cfg, monthly),
+            traces: propose_traces(s, cfg, tuning, monthly),
+            logs: propose_logs(s, cfg, tuning, monthly),
             metrics: usage.map_or_else(Vec::new, |u| propose_metrics(s, u, cfg)),
         }
     }
 }
 
-fn propose_traces(s: &Stats, cfg: &Config, monthly: f64) -> Option<TracePolicy> {
+fn propose_traces(s: &Stats, cfg: &Config, tuning: &Tuning, monthly: f64) -> Option<TracePolicy> {
     let normal: Vec<&Trace> =
         s.traces.traces.values().filter(|t| !cfg.in_incident(t.start, t.end)).collect();
     let mut routes = BTreeMap::<_, u64>::new();
     let mut durations = BTreeMap::<&str, Vec<u64>>::new();
-    for t in &normal {
+    for t in normal.iter().map(|t| t.at_decision()) {
         for r in &t.entries {
             *routes.entry(r).or_default() += 1;
         }
@@ -150,7 +187,7 @@ fn propose_traces(s: &Stats, cfg: &Config, monthly: f64) -> Option<TracePolicy> 
     }
     let mut common = BTreeMap::<String, BTreeSet<String>>::new();
     for ((svc, name), n) in routes {
-        if !svc.is_empty() && n >= cfg.tuning.common_route_min_traces {
+        if !svc.is_empty() && n >= tuning.common_route_min_traces {
             common.entry(svc.clone()).or_default().insert(name.clone());
         }
     }
@@ -170,7 +207,7 @@ fn propose_traces(s: &Stats, cfg: &Config, monthly: f64) -> Option<TracePolicy> 
     let mut p = TracePolicy {
         reason: String::new(),
         saving_per_month: 0.0,
-        baseline_percent: cfg.tuning.trace_baseline_percent,
+        baseline_percent: tuning.trace_baseline_percent,
         keep_errors: true,
         slow,
         common_routes: common,
@@ -194,8 +231,7 @@ fn propose_traces(s: &Stats, cfg: &Config, monthly: f64) -> Option<TracePolicy> 
     Some(p)
 }
 
-fn propose_logs(s: &Stats, cfg: &Config, monthly: f64) -> Vec<LogRule> {
-    let t = &cfg.tuning;
+fn propose_logs(s: &Stats, cfg: &Config, t: &Tuning, monthly: f64) -> Vec<LogRule> {
     let mut out = Vec::new();
     for (svc, drain) in s.logs.patterns.iter().filter(|(svc, _)| !svc.is_empty()) {
         for c in &drain.clusters {

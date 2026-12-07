@@ -3,7 +3,7 @@
 
 Needs Docker and a built ./target/release/observe. Uses a temporary directory.
 """
-import json, os, subprocess, sys, tempfile, time
+import json, os, subprocess, sys, tempfile, time, urllib.request
 from pathlib import Path
 
 IMAGE = "otel/opentelemetry-collector-contrib:0.140.0"
@@ -65,6 +65,47 @@ def run_collector(d, name):
     return len(spans), len(logs), metrics
 
 
+def late_errors(d):
+    """Send a trace whose error arrives after the decision, and one whose error arrives before."""
+    out = d / "out-late"
+    out.mkdir()
+    overlay = json.loads(json.dumps(OVERLAY))
+    for p in overlay["service"]["pipelines"].values():
+        if "receivers" in p:
+            p["receivers"] = ["otlp"]
+    (d / "overlay.yaml").write_text(json.dumps(overlay))
+    cname = f"observe-verify-{os.getpid()}-late"
+    cmd = docker(["--config", "/w/collector.yaml", "--config", "/w/overlay.yaml"],
+                 [f"{d}:/w:ro", f"{d}/captures:/in:ro", f"{out}:/out"])
+    cmd[3:3] = ["--name", cname, "-p", "127.0.0.1:0:4318"]
+    with open(d / "late.log", "w") as log:
+        p = subprocess.Popen(cmd, stdout=log, stderr=log)
+        try:
+            time.sleep(5)
+            port = subprocess.run(["docker", "port", cname, "4318"], check=True, capture_output=True, text=True).stdout
+            url = f"http://{port.split()[0]}/v1/traces"
+            batch = json.loads((d / "late.jsonl").read_text())
+
+            def send(i, trace):  # the fixture's first part is the healthy child, the second the failing root
+                part = json.loads(json.dumps(batch["resourceSpans"][i]))
+                part["scopeSpans"][0]["spans"][0]["traceId"] = trace
+                body = json.dumps({"resourceSpans": [part]}).encode()
+                urllib.request.urlopen(urllib.request.Request(url, body, {"Content-Type": "application/json"}), timeout=5)
+
+            late, early = "1" * 32, "2" * 32
+            for i, trace in ((0, late), (0, early), (1, early)):
+                send(i, trace)
+            time.sleep(9)  # past the 5s wait
+            send(1, late)
+            time.sleep(9)
+        finally:
+            subprocess.run(["docker", "stop", "-t", "15", cname], capture_output=True)
+            p.wait()
+    spans = [s for b in records(out / "traces.jsonl") for r in b["resourceSpans"]
+             for ss in r["scopeSpans"] for s in ss["spans"]]
+    return {t: sum(s["traceId"] == t for s in spans) for t in (late, early)}.values()
+
+
 def main():
     fails = 0
 
@@ -100,6 +141,10 @@ def main():
             for what, real, want in (("spans", spans, sim["spans"]), ("log lines", logs, sim["log_lines"])):
                 check(f"{name}: {what}: Collector {real}, simulator {want:.1f}", abs(real - want) <= tol * want + 1e-6)
             check(f"{name}: metrics {sorted(metrics)}", metrics == names)
+        # The policy still samples at zero, so only a rule can keep a trace.
+        late, early = late_errors(d)
+        check(f"late error: Collector keeps {late} of 2 spans, simulator expects 0", late == 0)
+        check(f"early error: Collector keeps {early} of 2 spans, simulator expects 2", early == 2)
     sys.exit(fails > 0)
 
 

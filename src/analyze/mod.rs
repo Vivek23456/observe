@@ -50,6 +50,7 @@ impl Stats {
             Batch::Logs(d) => s.logs.add(&d, cfg, &mut s.span),
             Batch::Metrics(d) => s.metrics.add(&d, &mut s.span),
         })?;
+        s.traces.finish();
         Ok(s)
     }
 }

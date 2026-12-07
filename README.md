@@ -1,6 +1,8 @@
 # observe
 
-Finds telemetry you pay for but do not need, proposes cuts, and tests them against your past incidents before you deploy them. It works offline on captured data and outputs an OpenTelemetry Collector config.
+Tests telemetry cost-saving policies against your past incidents before you deploy them.
+
+Sampling and filtering cut observability bills, but can throw away what explains the next outage. `observe` replays a policy over captured OpenTelemetry data, reports what it saves and which incident evidence it would have lost, and writes the Collector config. It works offline and is not a sampling engine: the OpenTelemetry Collector does the sampling.
 
 ## Try it
 
@@ -9,8 +11,9 @@ cargo build --release
 cargo run --release --example gen_fixture -- fixture   # synthetic data with one incident
 cd fixture
 ../target/release/observe analyze
-../target/release/observe generate    # writes policy.yaml and collector.yaml
-../target/release/observe replay
+../target/release/observe optimize --reduce 40   # writes policy.yaml and collector.yaml
+../target/release/observe check
+../target/release/observe explain
 ```
 
 ## Use your own data
@@ -45,9 +48,43 @@ cd fixture
        logs: ["connection pool exhausted"]
        metrics: [db.pool.active]  # OTLP name
    ```
-4. Run `generate`, review `policy.yaml`, then `replay`. After editing the policy, run `render` to rebuild `collector.yaml`.
+4. Run `optimize --reduce 40`, review `policy.yaml`, then `check`. After editing the policy, run `render` to rebuild `collector.yaml`.
 
-`replay` exit codes: 0 pass, 1 evidence lost, 2 error, 3 unverified.
+## Commands
+
+| Command | Does | Exits 1 when |
+|---|---|---|
+| `analyze` | Ranks telemetry by cost | |
+| `generate` | Proposes a policy from `[tuning]` | |
+| `optimize --reduce 40` | Finds the mildest policy that cuts cost by 40% without losing evidence | Target not reachable |
+| `compare [BASE] CANDIDATE` | Compares two policies, or one against keeping everything | Candidate loses evidence |
+| `check` (or `replay`) | Tests a policy against incidents and limits | Evidence lost or limit missed |
+| `explain` | Says what each rule cuts, saves and endangers | |
+| `render` | Rebuilds `collector.yaml` from an edited policy | |
+
+Other exit codes: 0 success, 2 error, 3 unverified. For `optimize`, 3 means the policy was written but not independently proven.
+
+### Why `optimize` reports held-out evidence
+
+It removes any rule that loses evidence, so it always passes the incidents it was given. That alone proves little. With three or more incidents, it also tunes on all but one, tests on that one, and repeats. Trust that column more.
+
+## Run it in CI
+
+Optional limits in `observe.toml`:
+
+```toml
+[limits]
+min_evidence_percent = 100    # the default
+min_reduction_percent = 30
+```
+
+Keep captures in private storage, not in the repository:
+
+```yaml
+- run: ./fetch-captures.sh    # yours: download captures from private storage
+- run: observe compare deployed-policy.yaml policy.yaml
+- run: observe check
+```
 
 ## Before deploying
 
@@ -57,11 +94,13 @@ cd fixture
 
 ## Limits
 
-- A pass covers only the incidents you supplied.
+- Results cover only the incidents you supplied. They do not guarantee future ones.
+- `compare` reads `observe` policies, not existing Collector configs.
 - A metric counts as unused if no supplied dashboard or rule names it. Ad hoc queries, SLO tools and autoscalers are invisible unless you include their files.
 - Wide metric labels are reported but not removed: doing that to cumulative metrics can produce wrong values.
 - Sizes are OTLP protobuf bytes, so your vendor's bill may differ. Savings exclude the cost of added span metrics and any archive.
 - Trace summaries are held in memory.
+- The Collector decides on a trace 30 seconds after its first span arrives. `check` models this using span end times, so network and batching delays are not included.
 
 ## Tests
 

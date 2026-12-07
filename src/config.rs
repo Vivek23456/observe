@@ -13,6 +13,8 @@ struct RawConfig {
     prices: Prices,
     #[serde(default)]
     tuning: Tuning,
+    #[serde(default)]
+    limits: Limits,
 }
 
 pub struct Config {
@@ -21,6 +23,21 @@ pub struct Config {
     pub incidents: Vec<Incident>,
     pub prices: Prices,
     pub tuning: Tuning,
+    pub limits: Limits,
+}
+
+/// What `observe check` insists on.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    pub min_reduction_percent: Option<f64>,
+    pub min_evidence_percent: f64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { min_reduction_percent: None, min_evidence_percent: 100.0 }
+    }
 }
 
 /// Prices come from the user's own bill; anything unset counts as free.
@@ -130,7 +147,13 @@ impl Config {
         captures.sort();
         captures.dedup();
         let t = &raw.tuning;
-        for p in [t.trace_baseline_percent, t.log_keep_percent] {
+        let l = &raw.limits;
+        for p in [
+            t.trace_baseline_percent,
+            t.log_keep_percent,
+            l.min_evidence_percent,
+            l.min_reduction_percent.unwrap_or(0.0),
+        ] {
             if !(0.0..=100.0).contains(&p) {
                 bail!("percentages must be between 0 and 100, got {p}");
             }
@@ -155,6 +178,7 @@ impl Config {
             incidents,
             prices: raw.prices,
             tuning: raw.tuning,
+            limits: raw.limits,
         })
     }
 
